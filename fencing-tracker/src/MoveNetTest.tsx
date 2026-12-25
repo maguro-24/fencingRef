@@ -4,6 +4,7 @@ import * as poseDetection from "@tensorflow-models/pose-detection";
 import { center, distance, follow, type Track } from "./tracking";
 import { elbowAngle, type Hand } from "./arm";
 import { backgroundShift } from "./pan";
+import { playable } from "./mov";
 import {
   getMovementSnapshot,
   newMovementTracker,
@@ -48,13 +49,18 @@ interface ExchangeLog {
 }
 
 interface Props {
-  onScore: (side: "left" | "right") => void;
-  onRemoveScore: () => void;
+  onScore?: (side: "left" | "right") => void;
+  onRemoveScore?: () => void;
 }
 
 export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
   const video = useRef<HTMLVideoElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const [marks, setMarks] = useState<{ start: number | null; end: number | null }>({ start: null, end: null });
+  const [mode, setMode] = useState<"mark" | "track">("mark");
+  const stopAt = useRef<number | null>(null); // pause tracking here
+  const [converting, setConverting] = useState("");
+  const redo = useRef(false); // analyze the frame again after a seek
   const [detector, setDetector] = useState<poseDetection.PoseDetector | null>(null);
   const [src, setSrc] = useState("");
   const [status, setStatus] = useState("Loading pose model");
@@ -96,8 +102,8 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
     }]);
     movement.current = newMovementTracker();
     setMovementNow(emptyMovement());
-    if (lights.includes("Left red")) onScore("left");
-    if (lights.includes("Right green")) onScore("right");
+    if (lights.includes("Left red")) onScore?.("left");
+    if (lights.includes("Right green")) onScore?.("right");
     setActiveLights([]);
   };
   const latest = useRef<{ frame: HTMLCanvasElement; poses: poseDetection.Pose[] } | null>(null);
@@ -139,6 +145,35 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
     resetMovement();
     setPicked(0);
     draw([]);
+  };
+
+  const trackExchange = () => {
+    const v = video.current;
+    if (!v || marks.start === null) return;
+    v.pause();
+    v.muted = true;
+    v.playbackRate = 0.25;
+    stopAt.current = null;
+    setMode("track");
+    setActiveLights([]);
+    v.currentTime = marks.start; // onSeeked clears the old tracking
+  };
+
+  const playExchange = () => {
+    const v = video.current;
+    if (!v) return;
+    stopAt.current = marks.end;
+    v.play().catch(() => {});
+  };
+
+  const backToMarking = () => {
+    const v = video.current;
+    if (!v) return;
+    v.pause();
+    v.muted = false;
+    v.playbackRate = 1;
+    stopAt.current = null;
+    setMode("mark");
   };
 
   const pick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -198,7 +233,12 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
     let camera = 0; // how far the picture has slid since this video was loaded
 
     const tick = async () => {
-      if (v.readyState >= 2 && v.currentTime !== lastTime) {
+      if (stopAt.current !== null && v.currentTime >= stopAt.current) {
+        v.pause();
+        stopAt.current = null;
+      }
+      if (v.readyState >= 2 && !v.seeking && (v.currentTime !== lastTime || redo.current)) {
+        redo.current = false;
         lastTime = v.currentTime;
         snapshot.width = v.videoWidth;
         snapshot.height = v.videoHeight;
@@ -277,36 +317,79 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
       <input
         type="file"
         accept="video/*"
-        onChange={(e) => {
+        onChange={async (e) => {
           const file = e.target.files?.[0];
           if (!file) return;
           if (src) URL.revokeObjectURL(src);
-          setSrc(URL.createObjectURL(file));
+          setSrc("");
+          setConverting("Preparing video…");
+          let clip: Blob = file;
+          try {
+            clip = await playable(file);
+            setConverting("");
+          } catch (error) {
+            setConverting(`Couldn't convert this file, using the original: ${error}`);
+          }
+          setSrc(URL.createObjectURL(clip));
           latest.current = null;
           setLog([]);
+          setMarks({ start: null, end: null });
+          setMode("mark");
+          stopAt.current = null;
           setActiveLights([]);
           reset();
         }}
       />
+      {converting && <p>{converting}</p>}
       <p>
         {picked === 0 ? "Pause, then tap the left fencer" : picked === 1 ? "Now tap the right fencer" : status}{" "}
         {picked > 0 && <button onClick={reset}>Pick again</button>}
       </p>
       <video
         ref={video}
-        onLoadedMetadata={(e) => (e.currentTarget.playbackRate = 0.25)}
         onSeeked={() => {
           tracks.current = [];
           latest.current = null;
+          redo.current = true;
           setPicked(0);
           resetMovement();
         }}
         src={src || undefined}
         controls
-        muted
         playsInline
         style={{ width: "100%", maxWidth: 320, display: "block" }}
       />
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+        {mode === "mark" ? (
+          <>
+            <button disabled={!src} onClick={() => setMarks({ start: video.current!.currentTime, end: null })}>
+              Mark allez
+            </button>
+            <button
+              disabled={marks.start === null}
+              onClick={() => {
+                const time = video.current!.currentTime;
+                if (time > marks.start!) setMarks({ ...marks, end: time });
+              }}
+            >
+              Mark touch
+            </button>
+            <button disabled={marks.end === null} onClick={trackExchange}>
+              Track this bout
+            </button>
+          </>
+        ) : (
+          <>
+            <button disabled={picked < 2} onClick={playExchange}>Play bout</button>
+            <button onClick={trackExchange}>Restart bout</button>
+            <button onClick={backToMarking}>Mark another</button>
+          </>
+        )}
+      </div>
+      <div style={{ fontSize: 12, opacity: 0.75, marginTop: 4 }}>
+        Allez: {marks.start === null ? "not marked" : `${marks.start.toFixed(2)}s`}, lights:{" "}
+        {marks.end === null ? "not marked" : `${marks.end.toFixed(2)}s`}
+      </div>
       <section style={{ margin: "12px 0", padding: 10, border: "1px solid #8886", borderRadius: 8 }}>
         <strong>Live movement (positive = advancing, negative = retreating)</strong>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 16, marginTop: 8 }}>
@@ -368,12 +451,9 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
           <button onClick={endExchange} disabled={picked < 2} style={{ marginRight: 8, padding: "8px 16px" }}>
             Record lights
           </button>
-          <button onClick={resetMovement} disabled={picked < 2} style={{ marginRight: 8, padding: "8px 16px" }}>
-            Allez (start exchange)
-          </button>
           {log.length > 0 && <button onClick={() => {
             const last = log[log.length - 1];
-            for (let i = 0; i < last.scoreCount; i++) onRemoveScore();
+            for (let i = 0; i < last.scoreCount; i++) onRemoveScore?.();
             setLog((old) => old.slice(0, -1));
           }}>Remove last</button>}
         </div>

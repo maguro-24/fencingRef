@@ -9,4 +9,5 @@ export default defineConfig({
       '@mediapipe/pose': fileURLToPath(new URL('./src/mediapipe-pose-stub.js', import.meta.url)),
     },
   },
+  optimizeDeps: { exclude: ["@ffmpeg/ffmpeg", "@ffmpeg/util"] },
 })
