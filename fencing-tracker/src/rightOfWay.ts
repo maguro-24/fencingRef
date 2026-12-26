@@ -137,7 +137,6 @@ export function recordRightOfWay(
     tracker.retreatTransferred = false;
 
     const fencer: FencerSide = side === 0 ? "left" : "right";
-    const opponent = otherSide(fencer);
     tracker.attackTime[side] = time;
 
     const opponentTime = tracker.attackTime[side === 0 ? 1 : 0];

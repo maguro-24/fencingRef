@@ -5,6 +5,11 @@ import { center, distance, follow, type Track } from "./tracking";
 import { elbowAngle, type Hand } from "./arm";
 import { backgroundShift } from "./pan";
 import { playable } from "./mov";
+import "./movenet.css";
+import { awardTouch } from "./touch";
+import { estimateBlade } from "./blade";
+import { findClicks, readAudio } from "./clicks";
+import { afterContacts, autoCall, CALLS, carryOver, judge, snap, type ArmSample, type Call } from "./contact";
 import {
   getMovementSnapshot,
   newMovementTracker,
@@ -44,8 +49,8 @@ interface ExchangeLog {
   scoreCount: number;
   time: number;
   movement: MovementSnapshot;
-  rightOfWay: string;
-  rightOfWayReason: string;
+  touch: string;
+  touchReason: string;
 }
 
 interface Props {
@@ -60,6 +65,19 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
   const [mode, setMode] = useState<"mark" | "track">("mark");
   const stopAt = useRef<number | null>(null); // pause tracking here
   const [converting, setConverting] = useState("");
+  const [audio, setAudio] = useState<Awaited<ReturnType<typeof readAudio>> | null>(null);
+  const [audioError, setAudioError] = useState("");
+  const clicks =
+    audio && marks.start !== null && marks.end !== null
+      ? findClicks(audio.samples, audio.sampleRate, marks.start, marks.end)
+      : null;
+  const arms = useRef<[ArmSample[], ArmSample[]]>([[], []]);
+  const [reviewing, setReviewing] = useState(false);
+  const replaying = useRef(false); // replays must not clear or add to the tracking
+  const [calls, setCalls] = useState<Record<number, Call>>({});
+  const [editing, setEditing] = useState<number | null>(null); // click whose choices are open
+  const [dragging, setDragging] = useState(false);
+  const [fileName, setFileName] = useState("");
   const redo = useRef(false); // analyze the frame again after a seek
   const [detector, setDetector] = useState<poseDetection.PoseDetector | null>(null);
   const [src, setSrc] = useState("");
@@ -78,6 +96,9 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
   const [angles, setAngles] = useState<(number | null)[]>([null, null]);
 
   const resetMovement = () => {
+    arms.current = [[], []];
+    setCalls({});
+    setEditing(null);
     movement.current = newMovementTracker();
     setMovementNow(emptyMovement());
     rightOfWay.current = newRightOfWayTracker();
@@ -85,27 +106,50 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
   };
 
   const endExchange = () => {
-    const time = video.current?.currentTime ?? 0;
+    const time = marks.end ?? video.current?.currentTime ?? 0; // replays move the video
     const reading = getMovementSnapshot(movement.current, time);
     const lights = [...activeLights];
-    const scoreCount = lights.filter((light) => light === "Left red" || light === "Right green").length;
-    const row = resolveRightOfWay(rightOfWay.current, "Exchange recorded");
-    setRightOfWayNow(row);
-    const rightOfWaySide = row.prediction === "left" ? "Left fencer" : row.prediction === "right" ? "Right fencer" : "Not assigned";
-    setLog((old) => [...old, {
+    const tracked = resolveRightOfWay(rightOfWay.current, "Exchange recorded");
+    setRightOfWayNow(tracked);
+    const contact = afterContacts(effective);
+    const row = contact ? { prediction: contact.side, reason: contact.reason } : tracked;
+    const touch = awardTouch(lights, row.prediction);
+    const scoreCount = touch.side ? 1 : 0;
+    if (log[0]?.scoreCount) onRemoveScore?.(); // recording again replaces the touch
+    setLog([{
       lights,
       scoreCount,
       time,
       movement: reading,
-      rightOfWay: rightOfWaySide,
-      rightOfWayReason: row.reason,
+      touch: touch.side === "left" ? "Left fencer" : touch.side === "right" ? "Right fencer" : "No touch awarded",
+      // the right-of-way reasoning only matters when both fencers hit
+      touchReason: touch.why.startsWith("Both") ? `${touch.why} ${row.reason}` : touch.why,
     }]);
     movement.current = newMovementTracker();
     setMovementNow(emptyMovement());
-    if (lights.includes("Left red")) onScore?.("left");
-    if (lights.includes("Right green")) onScore?.("right");
+    if (touch.side) onScore?.(touch.side);
     setActiveLights([]);
   };
+  // automatic calls, replaced by any answer from the person
+  const effective: Record<number, Call> = {};
+  let unanswered = 0;
+  const carried = new Set<number>();
+  let previous: { time: number; call: Call } | null = null;
+  for (const time of clicks ?? []) {
+    if ((arms.current[0][arms.current[0].length - 1]?.time ?? 0) < time + 0.12) continue; // not tracked yet
+    let call: Call | null = calls[time] ?? autoCall(arms.current, time);
+    if (!call) {
+      call = carryOver(arms.current, time, previous);
+      if (call) carried.add(time);
+    }
+    if (call) effective[time] = call;
+    else unanswered += 1;
+    previous = call ? { time, call } : null;
+  }
+  const contact = afterContacts(effective);
+  const shown = contact
+    ? { prediction: contact.side, status: "Updated from a blade contact", reason: contact.reason }
+    : rightOfWayNow;
   const latest = useRef<{ frame: HTMLCanvasElement; poses: poseDetection.Pose[] } | null>(null);
 
   // draws the last analyzed frame, with the matched skeletons on top
@@ -137,6 +181,15 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
         ctx.arc(k.x, k.y, ctx.lineWidth, 0, 2 * Math.PI);
         ctx.fill();
       }
+      const blade = estimateBlade(keypoints, hands.current[side], tracks.current[side]?.at.size ?? 0);
+      if (blade) {
+        ctx.setLineDash([ctx.lineWidth * 3, ctx.lineWidth * 2]); // dashed: estimated, not seen
+        ctx.beginPath();
+        ctx.moveTo(blade.from.x, blade.from.y);
+        ctx.lineTo(blade.to.x, blade.to.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     });
   };
 
@@ -148,6 +201,9 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
   };
 
   const trackExchange = () => {
+    setLog([]);
+    replaying.current = false;
+    setReviewing(false);
     const v = video.current;
     if (!v || marks.start === null) return;
     v.pause();
@@ -167,6 +223,9 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
   };
 
   const backToMarking = () => {
+    setLog([]);
+    replaying.current = false;
+    setReviewing(false);
     const v = video.current;
     if (!v) return;
     v.pause();
@@ -174,6 +233,53 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
     v.playbackRate = 1;
     stopAt.current = null;
     setMode("mark");
+  };
+
+  // plays half a second either side of a click, at normal speed
+  const listen = (time: number, rate = 1) => {
+    const v = video.current;
+    if (!v) return;
+    if (mode === "track") {
+      replaying.current = true;
+      setReviewing(true);
+    }
+    v.muted = false;
+    v.playbackRate = rate;
+    v.currentTime = Math.max(0, time - 0.5);
+    stopAt.current = time + 0.5;
+    v.play().catch(() => {});
+  };
+
+  const load = async (file: File) => {
+    // some systems give .mov files no type, so check the name too
+    if (!file.type.startsWith("video/") && !/\.(mov|mp4|webm)$/i.test(file.name)) {
+      setConverting("That file isn't a video.");
+      return;
+    }
+    setFileName(file.name);
+    if (src) URL.revokeObjectURL(src);
+    setSrc("");
+    replaying.current = false;
+    setReviewing(false);
+    setConverting("Preparing video…");
+    let clip: Blob = file;
+    try {
+      clip = await playable(file);
+      setConverting("");
+    } catch (error) {
+      setConverting(`Couldn't convert this file, using the original: ${error}`);
+    }
+    setSrc(URL.createObjectURL(clip));
+    setAudio(null);
+    setAudioError("");
+    readAudio(clip).then(setAudio, (error) => setAudioError(`Couldn't read the sound: ${error}`));
+    latest.current = null;
+    setLog([]);
+    setMarks({ start: null, end: null });
+    setMode("mark");
+    stopAt.current = null;
+    setActiveLights([]);
+    reset();
   };
 
   const pick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -237,7 +343,7 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
         v.pause();
         stopAt.current = null;
       }
-      if (v.readyState >= 2 && !v.seeking && (v.currentTime !== lastTime || redo.current)) {
+      if (!replaying.current && v.readyState >= 2 && !v.seeking && (v.currentTime !== lastTime || redo.current)) {
         redo.current = false;
         lastTime = v.currentTime;
         snapshot.width = v.videoWidth;
@@ -294,6 +400,19 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
           recordMovement(movement.current, lastTime, positions);
           const reading = getMovementSnapshot(movement.current, lastTime);
           setMovementNow(reading);
+          [reading.left, reading.right].forEach((fencer, side) => {
+            const keypoints = matches[side] >= 0 ? poses[matches[side]].keypoints : null;
+            // shoulder and wrist of the weapon arm
+            const [shoulder, wrist] = (hands.current[side] === "left" ? [5, 9] : [6, 10]).map((i) => keypoints?.[i]);
+            const torso = tracks.current[side].at.size;
+            const seen = shoulder && wrist && torso && (shoulder.score ?? 0) >= MIN_SCORE && (wrist.score ?? 0) >= MIN_SCORE;
+            arms.current[side].push({
+              time: lastTime,
+              wrist: seen ? { x: (wrist.x - shoulder.x) / torso, y: (wrist.y - shoulder.y) / torso } : null,
+              angle: elbows[side],
+              advancing: (fencer.velocity ?? 0) > 0.04,
+            });
+          });
           const row = recordRightOfWay(
             rightOfWay.current,
             lastTime,
@@ -313,41 +432,41 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
   }, [detector, src]);
 
   return (
-    <div style={{ padding: 12 }}>
-      <input
-        type="file"
-        accept="video/*"
-        onChange={async (e) => {
-          const file = e.target.files?.[0];
-          if (!file) return;
-          if (src) URL.revokeObjectURL(src);
-          setSrc("");
-          setConverting("Preparing video…");
-          let clip: Blob = file;
-          try {
-            clip = await playable(file);
-            setConverting("");
-          } catch (error) {
-            setConverting(`Couldn't convert this file, using the original: ${error}`);
-          }
-          setSrc(URL.createObjectURL(clip));
-          latest.current = null;
-          setLog([]);
-          setMarks({ start: null, end: null });
-          setMode("mark");
-          stopAt.current = null;
-          setActiveLights([]);
-          reset();
-        }}
-      />
-      {converting && <p>{converting}</p>}
-      <p>
-        {picked === 0 ? "Pause, then tap the left fencer" : picked === 1 ? "Now tap the right fencer" : status}{" "}
-        {picked > 0 && <button onClick={reset}>Pick again</button>}
+    <div className="ref">
+      <p style={{ marginTop: 0 }}>
+        <a href="#" style={{ color: "inherit" }}>Back to scoreboard</a>
       </p>
+      <label
+        className={dragging ? "drop over" : "drop"}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          const file = e.dataTransfer.files[0];
+          if (file) load(file);
+        }}
+      >
+        <strong>{fileName || "Drop a bout clip here"}</strong>
+        <span>{fileName ? "Drop or click to choose another" : "or click to choose a video"}</span>
+        <input
+          type="file"
+          accept="video/*"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) load(file);
+            e.target.value = ""; // lets the same file be chosen again
+          }}
+        />
+      </label>
+      {converting && <p>{converting}</p>}
       <video
         ref={video}
         onSeeked={() => {
+          if (replaying.current) return;
           tracks.current = [];
           latest.current = null;
           redo.current = true;
@@ -357,12 +476,15 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
         src={src || undefined}
         controls
         playsInline
-        style={{ width: "100%", maxWidth: 320, display: "block" }}
+        style={{ width: "100%", maxWidth: 640, display: "block", margin: "0 auto" }}
       />
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+      <div style={{ display: "flex", justifyContent: "center", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
         {mode === "mark" ? (
           <>
-            <button disabled={!src} onClick={() => setMarks({ start: video.current!.currentTime, end: null })}>
+            <button disabled={!src} onClick={() => {
+              setLog([]);
+              setMarks({ start: video.current!.currentTime, end: null });
+            }}>
               Mark allez
             </button>
             <button
@@ -372,17 +494,17 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
                 if (time > marks.start!) setMarks({ ...marks, end: time });
               }}
             >
-              Mark touch
+              Mark lights
             </button>
             <button disabled={marks.end === null} onClick={trackExchange}>
-              Track this bout
+              Track this exchange
             </button>
           </>
         ) : (
           <>
-            <button disabled={picked < 2} onClick={playExchange}>Play bout</button>
-            <button onClick={trackExchange}>Restart bout</button>
-            <button onClick={backToMarking}>Mark another</button>
+            <button disabled={picked < 2 || reviewing} onClick={playExchange}>Play exchange</button>
+            <button onClick={trackExchange}>Restart exchange</button>
+            <button onClick={backToMarking}>New touch</button>
           </>
         )}
       </div>
@@ -390,9 +512,92 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
         Allez: {marks.start === null ? "not marked" : `${marks.start.toFixed(2)}s`}, lights:{" "}
         {marks.end === null ? "not marked" : `${marks.end.toFixed(2)}s`}
       </div>
-      <section style={{ margin: "12px 0", padding: 10, border: "1px solid #8886", borderRadius: 8 }}>
+      <p style={{ textAlign: "center", margin: "10px 0 0" }}>
+        {picked === 0 ? "Pause, then tap the left fencer" : picked === 1 ? "Now tap the right fencer" : status}{" "}
+        {picked > 0 && <button onClick={reset}>Pick again</button>}
+      </p>
+      <canvas ref={canvas} onClick={pick} style={{ width: "100%", maxWidth: 640, display: "block", margin: "8px auto 0" }} />
+      <p style={{ textAlign: "center", margin: "8px 0" }}>
+        {["Left", "Right"].map((name, side) => (
+          <span key={name} style={{ color: COLORS[side], marginRight: 16 }}>
+            {name} arm: {angles[side] === null ? "not seen" : `${Math.round(angles[side]!)}°`}{" "}
+            <select defaultValue="right" onChange={(e) => (hands.current[side] = e.target.value as Hand)}>
+              <option value="right">right-handed</option>
+              <option value="left">left-handed</option>
+            </select>
+          </span>
+        ))}
+      </p>
+      {clicks && mode === "track" && (
+        <section className="card">
+          <strong>Blade contact decisions</strong>
+          <ul style={{ listStyle: "none", padding: 0 }}>
+          {clicks.map((time) => {
+            const reached = (arms.current[0][arms.current[0].length - 1]?.time ?? 0) >= time + 0.12;
+            const speed = (side: 0 | 1) => snap(arms.current[side], time)?.toFixed(1) ?? "?";
+            return (
+              <li key={time}>
+                {time.toFixed(2)}s:{" "}
+                {reached ? `${judge(arms.current, time)} (wrist speed: left ${speed(0)}, right ${speed(1)})` : "not tracked yet"}{" "}
+                {reached && (
+                  <>
+                    <button onClick={() => listen(time)}>Replay</button>{" "}
+                    <button onClick={() => listen(time, 0.25)}>Replay slow</button>
+                    <div style={{ marginTop: 4 }}>
+                      {effective[time] ? (
+                        <>
+                          {CALLS.find(({ call }) => JSON.stringify(call) === JSON.stringify(effective[time]))?.label}
+                          {calls[time] ? " (your answer)" : carried.has(time) ? " (carried over)" : " (automatic)"}{" "}
+                          <button className="small" onClick={() => setEditing(editing === time ? null : time)}>
+                            {editing === time ? "Cancel" : "Wrong"}
+                          </button>
+                        </>
+                      ) : (
+                        <strong>Unsure: which was it?</strong>
+                      )}
+                    </div>
+                    {(!effective[time] || editing === time) && (
+                    <div style={{ display: "flex", justifyContent: "center", flexWrap: "wrap", gap: 6, margin: "4px 0 10px" }}>
+                      {CALLS.map(({ label, call }) => {
+                        const chosen = JSON.stringify(effective[time]) === JSON.stringify(call);
+                        return (
+                          <button
+                            key={label}
+                            aria-pressed={chosen}
+                            onClick={() => {
+                              setCalls((old) => ({ ...old, [time]: call }));
+                              setEditing(null);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    )}
+                  </>
+                )}
+              </li>
+            );
+          })}
+          </ul>
+          {clicks.length === 0 && <div>No blade contacts found.</div>}
+        </section>
+      )}
+      {audioError && <p>{audioError}</p>}
+      {clicks && mode === "mark" && (
+        <div style={{ display: "flex", justifyContent: "center", flexWrap: "wrap", gap: 8, marginTop: 8, alignItems: "center" }}>
+          <span>{clicks.length ? "Possible blade contact:" : "No clicks found in this exchange."}</span>
+          {clicks.map((time) => (
+            <button key={time} onClick={() => listen(time)}>
+              {time.toFixed(2)}s
+            </button>
+          ))}
+        </div>
+      )}
+      <section className="card">
         <strong>Live movement (positive = advancing, negative = retreating)</strong>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 16, marginTop: 8 }}>
+        <div style={{ display: "flex", justifyContent: "center", flexWrap: "wrap", gap: 16, marginTop: 8 }}>
           <div>
             <strong style={{ color: COLORS[0] }}>Left fencer</strong>
             <div>2-second displacement: {signed(movementNow.left.displacement)} torso lengths</div>
@@ -411,32 +616,32 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
           <div style={{ fontSize: 12, opacity: 0.75 }}>Negative means closing; positive means separating.</div>
         </div>
       </section>
-      <section style={{ margin: "12px 0", padding: 10, border: "1px solid #8886", borderRadius: 8 }}>
+      <section className="card">
         <strong>Right of way</strong>
         <div style={{ marginTop: 6, fontSize: 18, fontWeight: 700 }}>
-          {rightOfWayNow.prediction === "left"
+          {shown.prediction === "left"
             ? "Left fencer has right of way"
-            : rightOfWayNow.prediction === "right"
+            : shown.prediction === "right"
               ? "Right fencer has right of way"
               : "Right of way not assigned yet"}
         </div>
-        <div style={{ marginTop: 6 }}>{rightOfWayNow.status}</div>
+        <div style={{ marginTop: 6 }}>{shown.status}</div>
         <div style={{ fontSize: 12, opacity: 0.75, marginTop: 4 }}>
-          <strong>Reasoning:</strong> {rightOfWayNow.reason}
+          <strong>Reasoning:</strong> {shown.reason}
         </div>
         <div style={{ fontSize: 12, opacity: 0.75, marginTop: 4 }}>
           Detects a bent-to-extended weapon arm while advancing. This is a video-based estimate,
           separate from the lights recorded below.
         </div>
       </section>
-      <section style={{ margin: "12px 0", padding: 10, border: "1px solid #8886", borderRadius: 8 }}>
+      <section className="card">
         <strong>Scoring-machine lights</strong>
         <div style={{ fontSize: 12, opacity: 0.75, margin: "4px 0 10px" }}>
           Select every light that was on. You can select multiple lights or none.
         </div>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+        <div style={{ display: "flex", justifyContent: "center", flexWrap: "wrap", gap: 12 }}>
           {["Left red", "Left white", "Right green", "Right white"].map((light) => (
-            <label key={light} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <label key={light} style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 6 }}>
               <input
                 type="checkbox"
                 checked={activeLights.includes(light)}
@@ -447,41 +652,25 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
             </label>
           ))}
         </div>
+        {unanswered > 0 && <p>Answer the unsure blade contacts before recording.</p>}
         <div style={{ marginTop: 10 }}>
-          <button onClick={endExchange} disabled={picked < 2} style={{ marginRight: 8, padding: "8px 16px" }}>
+          <button onClick={endExchange} disabled={picked < 2 || unanswered > 0} style={{ marginRight: 8 }}>
             Record lights
           </button>
-          {log.length > 0 && <button onClick={() => {
-            const last = log[log.length - 1];
-            for (let i = 0; i < last.scoreCount; i++) onRemoveScore?.();
-            setLog((old) => old.slice(0, -1));
-          }}>Remove last</button>}
         </div>
       </section>
-      <ol>
+      {log.length > 0 && <section className={`card result ${log[0].touch.startsWith("Left") ? "left" : log[0].touch.startsWith("Right") ? "right" : ""}`}>
         {log.map((x, i) => (
-          <li key={i}>
+          <div key={i}>
             Lights: {x.lights.length ? x.lights.join(" + ") : "None"} at {x.time.toFixed(2)}s:
             <div>Left: displacement {signed(x.movement.left.displacement)}, velocity {signed(x.movement.left.velocity)} torso lengths/sec ({movementLabel(x.movement.left.velocity)})</div>
             <div>Right: displacement {signed(x.movement.right.displacement)}, velocity {signed(x.movement.right.velocity)} torso lengths/sec ({movementLabel(x.movement.right.velocity)})</div>
             <div>Distance change: {signed(x.movement.distanceChange)} torso lengths</div>
-            <div>Right of way: {x.rightOfWay}</div>
-            <div>Reasoning: {x.rightOfWayReason}</div>
-          </li>
+            <div className="verdict">Touch: {x.touch}</div>
+            <div>Reasoning: {x.touchReason}</div>
+          </div>
         ))}
-      </ol>
-      <p>
-        {["Left", "Right"].map((name, side) => (
-          <span key={name} style={{ color: COLORS[side], marginRight: 16 }}>
-            {name} arm: {angles[side] === null ? "not seen" : `${Math.round(angles[side]!)}°`}{" "}
-            <select defaultValue="right" onChange={(e) => (hands.current[side] = e.target.value as Hand)}>
-              <option value="right">right-handed</option>
-              <option value="left">left-handed</option>
-            </select>
-          </span>
-        ))}
-      </p>
-      <canvas ref={canvas} onClick={pick} style={{ width: "100%", display: "block" }} />
+      </section>}
     </div>
   );
 }

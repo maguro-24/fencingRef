@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { addTouch, newBout, rename, score, undo, type Bout, type Side } from "./scoring";
+import Timer from "./Timer";
 import "./App.css";
 
 const KEY = "fencing-bout";
@@ -41,10 +42,14 @@ export default function App() {
 
   return (
     <main>
+      <Timer />
       <div className="strip">
         {fencer("left")}
         {fencer("right")}
       </div>
+      <a href="#movenet" style={{ color: "inherit", textAlign: "center", padding: "0.75rem" }}>
+        Open video referee
+      </a>
       <nav>
         {confirming ? (
           <>

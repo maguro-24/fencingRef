@@ -1,0 +1,38 @@
+/* referee desk: slate like a piste, with the scoring box's red and green */
+.ref {
+  --bg: #1b222c; --panel: #252e3a; --line: #3d4959; --ink: #eef2f6; --muted: #a9b4c2;
+  --left: #ff2d55; --right: #39ff14;
+  min-height: 100vh; box-sizing: border-box; padding: 24px 12px 48px; text-align: center;
+  background: var(--bg); color: var(--ink); color-scheme: dark;
+  font: 16px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+}
+.ref button, .ref select, .ref input::file-selector-button {
+  font: inherit; font-weight: 600; color: var(--ink); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px 16px; margin: 0; cursor: pointer;
+}
+.ref select { padding: 4px 8px; }
+.ref button:hover:not(:disabled) { border-color: var(--ink); }
+.ref button:focus-visible, .ref select:focus-visible { outline: 2px solid #6cb6ff; outline-offset: 2px; }
+.ref button:disabled { opacity: 0.4; cursor: default; }
+.ref button[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+.ref button.small { font-size: 12px; padding: 0 8px; }
+.ref video, .ref canvas { border-radius: 8px; }
+.ref .card {
+  max-width: 640px; box-sizing: border-box; margin: 16px auto; padding: 16px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+}
+.ref .card button { background: var(--bg); }
+.ref .card button[aria-pressed="true"] { background: var(--ink); }
+.ref li + li { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.ref .verdict { font-size: 40px; font-weight: 800; line-height: 1.2; margin: 8px 0; }
+.ref .result { border-width: 4px; }
+.ref .result.left { border-color: var(--left); }
+.ref .result.right { border-color: var(--right); }
+.ref .drop {
+  display: block; max-width: 640px; box-sizing: border-box; margin: 0 auto 16px; padding: 28px 16px;
+  border: 2px dashed var(--line); border-radius: 10px; background: var(--panel); cursor: pointer;
+}
+.ref .drop:hover, .ref .drop.over, .ref .drop:focus-within { border-color: var(--ink); }
+.ref .drop strong { display: block; font-size: 18px; overflow-wrap: anywhere; }
+.ref .drop span { color: var(--muted); font-size: 14px; }
+.ref .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; }
