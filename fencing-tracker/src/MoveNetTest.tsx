@@ -485,7 +485,7 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
               setLog([]);
               setMarks({ start: video.current!.currentTime, end: null });
             }}>
-              Mark allez
+              Mark start
             </button>
             <button
               disabled={marks.start === null}
@@ -494,16 +494,16 @@ export default function MoveNetTest({ onScore, onRemoveScore }: Props) {
                 if (time > marks.start!) setMarks({ ...marks, end: time });
               }}
             >
-              Mark lights
+              Mark touch
             </button>
             <button disabled={marks.end === null} onClick={trackExchange}>
-              Track this exchange
+              Track this touch
             </button>
           </>
         ) : (
           <>
-            <button disabled={picked < 2 || reviewing} onClick={playExchange}>Play exchange</button>
-            <button onClick={trackExchange}>Restart exchange</button>
+            <button disabled={picked < 2 || reviewing} onClick={playExchange}>Play touch</button>
+            <button onClick={trackExchange}>Restart touch</button>
             <button onClick={backToMarking}>New touch</button>
           </>
         )}
